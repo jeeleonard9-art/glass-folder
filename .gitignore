@@ -1,0 +1,23 @@
+# ===== 构建产物 =====
+bin/
+obj/
+_build/
+dist/
+*.user
+*.suo
+.vs/
+
+# ===== 本地配置与日志（含个人路径，不入库）=====
+config.json
+glassfolder.log
+
+# ===== WorkBuddy 工作区数据 =====
+.workbuddy/
+
+# ===== 验证截图（含个人桌面，不入库）=====
+verification/
+
+# ===== 杂项 =====
+*.tmp
+Thumbs.db
+.DS_Store

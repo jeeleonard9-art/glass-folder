@@ -9,6 +9,8 @@ dist/
 
 # ===== 本地配置与日志（含个人路径，不入库）=====
 config.json
+config.json.corrupt
+config.json.tmp
 glassfolder.log
 
 # ===== WorkBuddy 工作区数据 =====

@@ -22,13 +22,16 @@ GlassFolder/            应用源码（入口、窗口、控件、服务、Win32
 
 ## 构建
 
-需要 .NET 8 SDK。
+需要 .NET 8 SDK。运行必须在 Windows 上；在 Linux / macOS 上可以用 `EnableWindowsTargeting` 做交叉编译检查。
 
 ```bash
 cd GlassFolder
 
 # 开发构建（依赖本机已安装的 .NET 8 桌面运行时）
 dotnet build -c Release
+
+# Linux / macOS 交叉编译（不能运行 WPF 界面）
+dotnet build -c Release -p:EnableWindowsTargeting=true
 
 # 自包含单文件便携版（无需目标机器安装运行时）
 dotnet publish -c Release -r win-x64 \
@@ -48,6 +51,7 @@ dotnet publish -c Release -r win-x64 \
 - 关闭与重启后的图标恢复机制（正常退出还原、看门狗兜底、`--restore` 独立恢复）
 - 实现要点（玻璃材质自绘、窗口层级、点击穿透、DPI 与多显示器、动画性能优化）
 - 配置文件格式与已知限制
+- 损坏配置会备份为 `config.json.corrupt`，不会被当成首次运行覆盖
 
 ## 仓库约定
 

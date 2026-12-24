@@ -427,6 +427,36 @@ public static class SelfTest
                 back.Folders[0].Name == "测试" && back.Folders[0].X == 120 && back.Folders[0].Size == 2 &&
                 back.Folders[0].Items.Count == 1 && back.Folders[0].Items[0].Path == @"C:\x\a.lnk");
             Check("原子写入无残留临时文件", !File.Exists(configPath + ".tmp"));
+            Check("HideOnDrop / HiddenByUs 往返",
+                back is not null && back.HideOnDrop);
+
+            var flagged = new AppConfig
+            {
+                HideOnDrop = false,
+                Folders =
+                {
+                    new FolderModel
+                    {
+                        Name = "隐藏",
+                        Items = { new AppItem { Path = @"C:\x\b.lnk", Name = "B", HiddenByUs = true } }
+                    }
+                }
+            };
+            store.Save(flagged);
+            var flaggedBack = store.Load();
+            Check("HiddenByUs 往返",
+                flaggedBack is not null && !flaggedBack.HideOnDrop &&
+                flaggedBack.Folders[0].Items[0].HiddenByUs);
+
+            File.WriteAllText(configPath, "{ this is not json");
+            var corrupt = store.Load();
+            Check("损坏配置不抛异常", corrupt is null && store.LastLoadFailed);
+            Check("损坏配置已备份", File.Exists(configPath + ".corrupt"));
+
+            File.WriteAllText(configPath, """{ "theme": "dark", "folders": null }""");
+            var nullFolders = store.Load();
+            Check("folders 为 null 时归一化",
+                nullFolders is not null && nullFolders.Folders is not null && nullFolders.Folders.Count == 0);
 
             // 2) 扩展名白名单
             Check("接受 .lnk/.url/.exe/.ico",
@@ -499,6 +529,9 @@ public static class SelfTest
                              Math.Abs(win.Height - (108 + 2 * GlassMath.MarginCollapsed + FolderView.LabelDip)) < 1,
                 win.ToString());
             Check("DPI 换算", GlassMath.ToPx(108, 144) == 162 && GlassMath.ToPx(108, 96) == 108);
+            Check("夹取范围", GlassMath.ClampToRange(5, 10, 20) == 10 &&
+                              GlassMath.ClampToRange(25, 10, 20) == 20 &&
+                              GlassMath.ClampToRange(7, 20, 10) == 15);
 
             // 6) 主题
             var theme = new ThemeService();
@@ -629,33 +662,11 @@ public static class Recovery
         var config = store.Load();
         if (config is null)
         {
-            Log.Info("恢复：没有找到配置文件");
+            Log.Info(store.LastLoadFailed ? "恢复：配置文件损坏，无法还原" : "恢复：没有找到配置文件");
             return 0;
         }
 
-        var restored = 0;
-        foreach (var folder in config.Folders)
-        foreach (var item in folder.Items)
-        {
-            if (!item.HiddenByUs) continue;
-            try
-            {
-                if (!File.Exists(item.Path)) continue;
-                var attrs = File.GetAttributes(item.Path);
-                if ((attrs & FileAttributes.Hidden) == 0) continue;
-
-                File.SetAttributes(item.Path, attrs & ~FileAttributes.Hidden);
-                NativeMethods.SHChangeNotify(NativeMethods.SHCNE_UPDATEITEM, NativeMethods.SHCNF_PATHW,
-                    item.Path, IntPtr.Zero);
-                restored++;
-            }
-            catch (Exception ex)
-            {
-                Log.Warn($"恢复失败 {item.Path}：{ex.Message}");
-            }
-        }
-
-        Log.Info($"恢复：已还原 {restored} 个桌面图标");
+        FolderManager.RestoreHiddenAttributes(config);
         return 0;
     }
 
@@ -675,6 +686,38 @@ public static class Recovery
             // 主进程已经不在了，直接还原
         }
 
+        // 用户可能已经重新打开了 Glass Folder；此时再还原会把新实例刚收纳的图标露出来
+        if (IsMainInstanceRunning())
+        {
+            try
+            {
+                var store = new ConfigStore();
+                Log.Init(Path.Combine(Path.GetDirectoryName(store.FilePath) ?? ".", "glassfolder.log"));
+                Log.Info("看门狗：检测到新的主实例，跳过还原");
+            }
+            catch
+            {
+                // 日志失败不影响跳过还原
+            }
+
+            return 0;
+        }
+
         return Restore(args);
+    }
+
+    private static bool IsMainInstanceRunning()
+    {
+        try
+        {
+            if (!Mutex.TryOpenExisting(Program.SingleInstanceMutex, out var mutex))
+                return false;
+            mutex.Dispose();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 }

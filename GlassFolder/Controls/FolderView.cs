@@ -180,7 +180,7 @@ public sealed class FolderView : Grid
         var count = Math.Min(9, _folder.Items.Count);
         for (var i = 0; i < count; i++)
         {
-            var img = MakeIcon(_icons[i], icon, small: true);
+            var img = MakeIcon(IconAt(i), icon, small: true);
             img.Margin = new Thickness(gap / 2);
             Grid.SetRow(img, i / 3);
             Grid.SetColumn(img, i % 3);
@@ -286,7 +286,7 @@ public sealed class FolderView : Grid
             for (var i = 0; i < count; i++)
             {
                 var iconSize = CellDip - 24;
-                var img = MakeIcon(_icons[i], iconSize, small: false);
+                var img = MakeIcon(IconAt(i), iconSize, small: false);
 
                 // 注意：不要给单元格挂 ToolTip。WPF 的提示框是独立弹出窗口，
                 // 会拦截鼠标按下事件，导致「点图标没反应」「拖不出面板」。
@@ -353,6 +353,14 @@ public sealed class FolderView : Grid
                 decorator.Child = null;
                 break;
         }
+    }
+
+    private IconInfo IconAt(int index)
+    {
+        if (index >= 0 && index < _icons.Count) return _icons[index];
+        var name = index >= 0 && index < _folder.Items.Count ? _folder.Items[index].Name : "?";
+        var fallback = IconService.Generic(name);
+        return new IconInfo(fallback, fallback, true);
     }
 
     private static Image MakeIcon(IconInfo info, double size, bool small)

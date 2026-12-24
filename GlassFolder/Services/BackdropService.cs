@@ -9,8 +9,8 @@ namespace GlassFolder.Services;
 
 /// <summary>
 /// 「磨砂玻璃」的背景来源：对桌面做一次快照 → 大幅缩小 → 多遍盒式模糊（约等于高斯）。
-/// 每个文件夹窗口按自己的屏幕位置从这张模糊图里取对应区域，因此移动文件夹时背景天然对齐，
-/// 且不会把文件夹自己拍进去（拍摄前会临时隐藏所有自有窗口）。
+/// 每个文件夹窗口按自己的屏幕位置从这张模糊图里取对应区域，因此移动文件夹时背景天然对齐。
+/// PrintWindow 只渲染桌面窗口，拍不到我们的文件夹；整屏抓图回退时才会临时隐藏自有窗口。
 /// </summary>
 public sealed class BackdropService
 {
@@ -28,7 +28,7 @@ public sealed class BackdropService
     /// 也就不会打断正在进行的拖拽），也不会把其他程序窗口和任务栏拍进玻璃背景。
     /// PrintWindow 不可用时退回整屏抓图。
     /// </summary>
-    public void CaptureDesktop()
+    public void CaptureDesktop(IReadOnlyList<IntPtr>? hideWindows = null)
     {
         try
         {
@@ -37,11 +37,11 @@ public sealed class BackdropService
             var h = (int)bounds.Height;
             if (w <= 0 || h <= 0) return;
 
-            var full = TryPrintDesktop(w, h);
+            var full = TryPrintDesktop(w, h, bounds);
             if (full is null || IsBlank(full))
             {
                 if (full is not null) Log.Warn("PrintWindow 抓桌面得到空白画面，改用整屏抓图");
-                full = CaptureScreen(out bounds);
+                full = CaptureScreenHiding(hideWindows, out bounds);
             }
 
             if (full is null) return;
@@ -54,19 +54,31 @@ public sealed class BackdropService
     }
 
     /// <summary>用 PrintWindow 把桌面窗口渲染到内存位图。</summary>
-    private static BitmapSource? TryPrintDesktop(int w, int h)
+    private static BitmapSource? TryPrintDesktop(int w, int h, Rect virtualBounds)
     {
         var progman = NativeMethods.GetShellWindow();
         if (progman == IntPtr.Zero) return null;
 
-        var hdcScreen = NativeMethods.GetDC(IntPtr.Zero);
-        var hdcMem = NativeMethods.CreateCompatibleDC(hdcScreen);
-        var hbmp = NativeMethods.CreateCompatibleBitmap(hdcScreen, w, h);
-        var old = NativeMethods.SelectObject(hdcMem, hbmp);
+        // Progman 通常只覆盖主显示器。虚拟桌面更大或原点为负时，PrintWindow 填不满整张图，
+        // 必须退回整屏抓图，否则副屏上的玻璃会裁到错误的背景。
+        if (NativeMethods.GetWindowRect(progman, out var rc))
+        {
+            if (rc.Left > virtualBounds.X || rc.Top > virtualBounds.Y ||
+                rc.Right < virtualBounds.X + virtualBounds.Width ||
+                rc.Bottom < virtualBounds.Y + virtualBounds.Height)
+                return null;
+        }
+
+        if (!TryCreateSurface(w, h, out var hdcScreen, out var hdcMem, out var hbmp, out var old))
+            return null;
+
         try
         {
             if (!NativeMethods.PrintWindow(progman, hdcMem, NativeMethods.PW_RENDERFULLCONTENT))
                 return null;
+
+            NativeMethods.SelectObject(hdcMem, old);
+            old = IntPtr.Zero;
 
             var src = Imaging.CreateBitmapSourceFromHBitmap(
                 hbmp, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
@@ -75,10 +87,7 @@ public sealed class BackdropService
         }
         finally
         {
-            NativeMethods.SelectObject(hdcMem, old);
-            NativeMethods.DeleteObject(hbmp);
-            NativeMethods.DeleteDC(hdcMem);
-            NativeMethods.ReleaseDC(IntPtr.Zero, hdcScreen);
+            ReleaseSurface(hdcScreen, hdcMem, hbmp, old);
         }
     }
 
@@ -116,6 +125,31 @@ public sealed class BackdropService
         }
     }
 
+    /// <summary>整屏抓图前临时隐藏自有窗口，避免把玻璃文件夹拍进背景。</summary>
+    private static BitmapSource? CaptureScreenHiding(IReadOnlyList<IntPtr>? hideWindows, out Rect bounds)
+    {
+        var hidden = new List<IntPtr>();
+        if (hideWindows is not null)
+        {
+            foreach (var hwnd in hideWindows)
+            {
+                if (hwnd == IntPtr.Zero || !NativeMethods.IsWindowVisible(hwnd)) continue;
+                NativeMethods.ShowWindow(hwnd, NativeMethods.SW_HIDE);
+                hidden.Add(hwnd);
+            }
+        }
+
+        try
+        {
+            return CaptureScreen(out bounds);
+        }
+        finally
+        {
+            foreach (var hwnd in hidden)
+                NativeMethods.ShowWindow(hwnd, NativeMethods.SW_SHOWNOACTIVATE);
+        }
+    }
+
     /// <summary>抓取整块虚拟桌面的原始画面（物理像素）。失败返回 null。</summary>
     public static BitmapSource? CaptureScreen(out Rect bounds)
     {
@@ -124,15 +158,17 @@ public sealed class BackdropService
         var h = (int)bounds.Height;
         if (w <= 0 || h <= 0) return null;
 
-        var hdcScreen = NativeMethods.GetDC(IntPtr.Zero);
-        var hdcMem = NativeMethods.CreateCompatibleDC(hdcScreen);
-        var hbmp = NativeMethods.CreateCompatibleBitmap(hdcScreen, w, h);
-        var old = NativeMethods.SelectObject(hdcMem, hbmp);
+        if (!TryCreateSurface(w, h, out var hdcScreen, out var hdcMem, out var hbmp, out var old))
+            return null;
+
         try
         {
             if (!NativeMethods.BitBlt(hdcMem, 0, 0, w, h, hdcScreen, (int)bounds.X, (int)bounds.Y,
                     NativeMethods.SRCCOPY))
                 return null;
+
+            NativeMethods.SelectObject(hdcMem, old);
+            old = IntPtr.Zero;
 
             var full = Imaging.CreateBitmapSourceFromHBitmap(
                 hbmp, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
@@ -141,11 +177,50 @@ public sealed class BackdropService
         }
         finally
         {
-            NativeMethods.SelectObject(hdcMem, old);
-            NativeMethods.DeleteObject(hbmp);
+            ReleaseSurface(hdcScreen, hdcMem, hbmp, old);
+        }
+    }
+
+    private static bool TryCreateSurface(int w, int h, out IntPtr hdcScreen, out IntPtr hdcMem,
+        out IntPtr hbmp, out IntPtr old)
+    {
+        hdcScreen = IntPtr.Zero;
+        hdcMem = IntPtr.Zero;
+        hbmp = IntPtr.Zero;
+        old = IntPtr.Zero;
+
+        hdcScreen = NativeMethods.GetDC(IntPtr.Zero);
+        if (hdcScreen == IntPtr.Zero) return false;
+
+        hdcMem = NativeMethods.CreateCompatibleDC(hdcScreen);
+        if (hdcMem == IntPtr.Zero)
+        {
+            NativeMethods.ReleaseDC(IntPtr.Zero, hdcScreen);
+            hdcScreen = IntPtr.Zero;
+            return false;
+        }
+
+        hbmp = NativeMethods.CreateCompatibleBitmap(hdcScreen, w, h);
+        if (hbmp == IntPtr.Zero)
+        {
             NativeMethods.DeleteDC(hdcMem);
             NativeMethods.ReleaseDC(IntPtr.Zero, hdcScreen);
+            hdcMem = IntPtr.Zero;
+            hdcScreen = IntPtr.Zero;
+            return false;
         }
+
+        old = NativeMethods.SelectObject(hdcMem, hbmp);
+        return true;
+    }
+
+    private static void ReleaseSurface(IntPtr hdcScreen, IntPtr hdcMem, IntPtr hbmp, IntPtr old)
+    {
+        if (hdcMem != IntPtr.Zero && old != IntPtr.Zero)
+            NativeMethods.SelectObject(hdcMem, old);
+        if (hbmp != IntPtr.Zero) NativeMethods.DeleteObject(hbmp);
+        if (hdcMem != IntPtr.Zero) NativeMethods.DeleteDC(hdcMem);
+        if (hdcScreen != IntPtr.Zero) NativeMethods.ReleaseDC(IntPtr.Zero, hdcScreen);
     }
 
     /// <summary>从给定图片生成快照（离线预览用）。</summary>

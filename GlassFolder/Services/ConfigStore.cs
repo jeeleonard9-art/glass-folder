@@ -28,6 +28,9 @@ public sealed class ConfigStore
 
     public string FilePath { get; }
 
+    /// <summary>最近一次 Load 是否因为文件损坏/无法解析而失败（区别于「文件不存在」的首次运行）。</summary>
+    public bool LastLoadFailed { get; private set; }
+
     public ConfigStore(string? overridePath = null)
     {
         FilePath = overridePath ?? ResolveDefaultPath();
@@ -53,23 +56,73 @@ public sealed class ConfigStore
         return System.IO.Path.Combine(dir, "config.json");
     }
 
-    /// <summary>读取配置；文件不存在返回 null（首次运行）。</summary>
+    /// <summary>读取配置；文件不存在返回 null（首次运行）。损坏时备份原文件并返回 null，同时置 LastLoadFailed。</summary>
     public AppConfig? Load()
     {
         lock (_gate)
         {
+            LastLoadFailed = false;
             try
             {
                 if (!File.Exists(FilePath)) return null;
                 var json = File.ReadAllText(FilePath, Encoding.UTF8);
-                if (string.IsNullOrWhiteSpace(json)) return null;
-                return JsonSerializer.Deserialize<AppConfig>(json, Options);
+                if (string.IsNullOrWhiteSpace(json))
+                {
+                    LastLoadFailed = true;
+                    BackupCorruptFile();
+                    Log.Warn("配置文件为空，已备份并使用空配置");
+                    return null;
+                }
+
+                var config = JsonSerializer.Deserialize<AppConfig>(json, Options);
+                if (config is null)
+                {
+                    LastLoadFailed = true;
+                    BackupCorruptFile();
+                    Log.Warn("配置文件无法解析，已备份并使用空配置");
+                    return null;
+                }
+
+                Normalize(config);
+                return config;
             }
             catch (Exception ex)
             {
-                Log.Warn($"配置读取失败，使用空配置：{ex.Message}");
+                LastLoadFailed = true;
+                BackupCorruptFile();
+                Log.Warn($"配置读取失败，已备份损坏文件：{ex.Message}");
                 return null;
             }
+        }
+    }
+
+    /// <summary>把 JSON 里的 null 列表收成空列表，避免启动时 NullReferenceException。</summary>
+    public static void Normalize(AppConfig config)
+    {
+        config.Theme ??= "auto";
+        config.Folders ??= new List<FolderModel>();
+        config.Folders.RemoveAll(folder => folder is null);
+        foreach (var folder in config.Folders)
+        {
+            folder.Items ??= new List<AppItem>();
+            folder.Items.RemoveAll(item => item is null);
+            if (string.IsNullOrWhiteSpace(folder.Id))
+                folder.Id = Guid.NewGuid().ToString("N");
+        }
+    }
+
+    private void BackupCorruptFile()
+    {
+        try
+        {
+            if (!File.Exists(FilePath)) return;
+            var backup = FilePath + ".corrupt";
+            File.Copy(FilePath, backup, overwrite: true);
+            Log.Warn($"已备份损坏的配置到 {backup}");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"备份损坏配置失败：{ex.Message}");
         }
     }
 
@@ -100,6 +153,16 @@ public sealed class ConfigStore
             }
             catch (Exception ex)
             {
+                try
+                {
+                    var tmp = FilePath + ".tmp";
+                    if (File.Exists(tmp)) File.Delete(tmp);
+                }
+                catch
+                {
+                    // 残留临时文件不影响下次重试
+                }
+
                 Log.Warn($"配置写入失败：{ex.Message}");
                 return false;
             }

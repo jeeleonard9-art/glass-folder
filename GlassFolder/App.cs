@@ -10,6 +10,9 @@ namespace GlassFolder;
 
 public static class Program
 {
+    /// <summary>主实例互斥量。看门狗用它判断「主程序是否已经重新启动」，避免把新实例刚藏起来的图标又还原掉。</summary>
+    public const string SingleInstanceMutex = "GlassFolder.SingleInstance.9f2c";
+
     [STAThread]
     public static int Main(string[] args)
     {
@@ -22,7 +25,7 @@ public static class Program
         if (list.Contains("--watchdog")) return Diagnostics.Recovery.Watchdog(list);
         if (list.Contains("--restore")) return Diagnostics.Recovery.Restore(list);
 
-        using var mutex = new Mutex(true, "GlassFolder.SingleInstance.9f2c", out var created);
+        using var mutex = new Mutex(true, SingleInstanceMutex, out var created);
         if (!created) return 0; // 已在运行
 
         var app = new App();
@@ -34,6 +37,7 @@ public static class Program
 public sealed class App : System.Windows.Application
 {
     private Forms.NotifyIcon? _tray;
+    private Icon? _trayIcon;
     private FolderManager? _manager;
     private readonly List<(Forms.ToolStripMenuItem Item, Models.GlassTheme Mode)> _themeItems = new();
 
@@ -165,12 +169,13 @@ public sealed class App : System.Windows.Application
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add(quit);
 
+        _trayIcon = LoadIcon();
         _tray = new Forms.NotifyIcon
         {
             Visible = true,
             Text = "Glass Folder",
             ContextMenuStrip = menu,
-            Icon = LoadIcon()
+            Icon = _trayIcon
         };
         _tray.DoubleClick += (_, _) => _manager?.CreateFolder();
 
@@ -201,7 +206,10 @@ public sealed class App : System.Windows.Application
         try
         {
             var path = Environment.ProcessPath;
-            if (!string.IsNullOrEmpty(path))
+            // 用 `dotnet GlassFolder.dll` 启动时 ProcessPath 是 dotnet.exe，不能拿它的图标当托盘图标
+            if (!string.IsNullOrEmpty(path) &&
+                !string.Equals(Path.GetFileNameWithoutExtension(path), "dotnet",
+                    StringComparison.OrdinalIgnoreCase))
             {
                 var icon = Icon.ExtractAssociatedIcon(path);
                 if (icon is not null) return icon;
@@ -227,6 +235,12 @@ public sealed class App : System.Windows.Application
         }
 
         _tray?.Dispose();
+        if (_trayIcon is not null && !ReferenceEquals(_trayIcon, SystemIcons.Application))
+        {
+            _trayIcon.Dispose();
+            _trayIcon = null;
+        }
+
         Log.Info("Glass Folder 退出");
         base.OnExit(e);
     }

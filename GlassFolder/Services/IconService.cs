@@ -23,14 +23,17 @@ public static class IconService
     private const byte AlphaCutoff = 24;
     private const double CornerRadiusRatio = 0.24;
 
-    private static readonly Dictionary<string, IconInfo> Cache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, CacheEntry> Cache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object Gate = new();
+
+    private readonly record struct CacheEntry(IconInfo Info, long Stamp);
 
     public static IconInfo Get(string path, string displayName)
     {
         lock (Gate)
         {
-            if (Cache.TryGetValue(path, out var cached)) return cached;
+            var stamp = Stamp(path);
+            if (Cache.TryGetValue(path, out var cached) && cached.Stamp == stamp) return cached.Info;
 
             IconInfo info;
             try
@@ -45,7 +48,7 @@ public static class IconService
                 info = new IconInfo(fallback, Resize(fallback, SmallSize), true);
             }
 
-            Cache[path] = info;
+            Cache[path] = new CacheEntry(info, stamp);
             return info;
         }
     }
@@ -53,6 +56,21 @@ public static class IconService
     public static void Clear()
     {
         lock (Gate) Cache.Clear();
+    }
+
+    /// <summary>用最后写入时间 + 文件大小做缓存戳；快捷方式被替换后下次取图标会重新提取。</summary>
+    private static long Stamp(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists) return 0;
+            return info.LastWriteTimeUtc.Ticks ^ (info.Length * 397);
+        }
+        catch
+        {
+            return 0;
+        }
     }
 
     private static IconInfo Build(string path, string displayName)

@@ -85,11 +85,7 @@ public sealed class FolderWindow : Window
 
         _view.DragEnter += OnDragEnter;
         _view.DragOver += OnDragOver;
-        _view.DragLeave += (_, _) =>
-        {
-            _view.SetDropIndex(-1);
-            Log.Info("DragLeave");
-        };
+        _view.DragLeave += (_, _) => _view.SetDropIndex(-1);
         _view.Drop += OnDrop;
 
         LoadIcons();
@@ -662,11 +658,7 @@ public sealed class FolderWindow : Window
 
     // ------------------------------------------------------------------ 从桌面拖入
 
-    private void OnDragEnter(object sender, DragEventArgs e)
-    {
-        Log.Info("DragEnter");
-        OnDragOver(sender, e);
-    }
+    private void OnDragEnter(object sender, DragEventArgs e) => OnDragOver(sender, e);
 
     private void OnDragOver(object sender, DragEventArgs e)
     {

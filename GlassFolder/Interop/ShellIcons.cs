@@ -57,11 +57,12 @@ internal static class ShellIcons
     public static BitmapSource? Extract(string path, int size)
     {
         // 1) IShellItemImageFactory
+        object? com = null;
         try
         {
             var iid = IID_IShellItemImageFactory;
-            SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out var obj);
-            if (obj is IShellItemImageFactory factory)
+            SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out com);
+            if (com is IShellItemImageFactory factory)
             {
                 factory.GetImage(new SIZE { cx = size, cy = size },
                     SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY, out var hbmp);
@@ -83,57 +84,56 @@ internal static class ShellIcons
         {
             // 回退到下一条路径
         }
+        finally
+        {
+            if (com is not null) Marshal.ReleaseComObject(com);
+        }
 
         // 2) SHDefExtractIcon
+        var hLarge = IntPtr.Zero;
+        var hSmall = IntPtr.Zero;
         try
         {
-            SHDefExtractIcon(path, 0, 0, out var hLarge, out var hSmall, (uint)size);
-            try
+            SHDefExtractIcon(path, 0, 0, out hLarge, out hSmall, (uint)size);
+            if (hLarge != IntPtr.Zero)
             {
-                if (hLarge != IntPtr.Zero)
-                {
-                    var src = Imaging.CreateBitmapSourceFromHIcon(hLarge, Int32Rect.Empty,
-                        BitmapSizeOptions.FromEmptyOptions());
-                    src.Freeze();
-                    return src;
-                }
-            }
-            finally
-            {
-                if (hLarge != IntPtr.Zero) DestroyIcon(hLarge);
-                if (hSmall != IntPtr.Zero) DestroyIcon(hSmall);
+                var src = Imaging.CreateBitmapSourceFromHIcon(hLarge, Int32Rect.Empty,
+                    BitmapSizeOptions.FromEmptyOptions());
+                src.Freeze();
+                return src;
             }
         }
         catch
         {
             // 回退到下一条路径
         }
+        finally
+        {
+            if (hLarge != IntPtr.Zero) DestroyIcon(hLarge);
+            if (hSmall != IntPtr.Zero) DestroyIcon(hSmall);
+        }
 
         // 3) ExtractIconEx（32px 兜底）
+        hLarge = IntPtr.Zero;
+        hSmall = IntPtr.Zero;
         try
         {
-            if (ExtractIconEx(path, 0, out var hLarge, out var hSmall, 1) > 0)
+            if (ExtractIconEx(path, 0, out hLarge, out hSmall, 1) > 0 && hLarge != IntPtr.Zero)
             {
-                try
-                {
-                    if (hLarge != IntPtr.Zero)
-                    {
-                        var src = Imaging.CreateBitmapSourceFromHIcon(hLarge, Int32Rect.Empty,
-                            BitmapSizeOptions.FromEmptyOptions());
-                        src.Freeze();
-                        return src;
-                    }
-                }
-                finally
-                {
-                    if (hLarge != IntPtr.Zero) DestroyIcon(hLarge);
-                    if (hSmall != IntPtr.Zero) DestroyIcon(hSmall);
-                }
+                var src = Imaging.CreateBitmapSourceFromHIcon(hLarge, Int32Rect.Empty,
+                    BitmapSizeOptions.FromEmptyOptions());
+                src.Freeze();
+                return src;
             }
         }
         catch
         {
             // 全部失败
+        }
+        finally
+        {
+            if (hLarge != IntPtr.Zero) DestroyIcon(hLarge);
+            if (hSmall != IntPtr.Zero) DestroyIcon(hSmall);
         }
 
         return null;
@@ -167,6 +167,7 @@ internal static class ShellIcons
         };
 
         var hdc = NativeMethods.CreateCompatibleDC(IntPtr.Zero);
+        if (hdc == IntPtr.Zero) return null;
         try
         {
             if (NativeMethods.GetDIBits(hdc, hbmp, 0, (uint)h, buffer, ref info, 0) == 0) return null;

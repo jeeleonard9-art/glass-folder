@@ -66,15 +66,16 @@ public sealed class FolderManager : IDisposable
         _desktop = NativeMethods.GetShellWindow();
 
         var loaded = _store.Load();
-        FirstRun = loaded is null;
+        // 损坏的配置已经备份；不要当成首次运行去覆盖成「只有一个空文件夹」
+        FirstRun = loaded is null && !_store.LastLoadFailed;
         _config = loaded ?? new AppConfig();
+        ConfigStore.Normalize(_config);
 
         Theme.SetMode(ThemeService.Parse(_config.Theme));
         HideOnDrop = _config.HideOnDrop;
         Theme.Changed += OnThemeChanged;
         Backdrop.Changed += OnBackdropChanged;
 
-        // PrintWindow 只抓桌面窗口，不会拍到文件夹自己，也就不需要隐藏窗口
         Backdrop.CaptureDesktop();
 
         foreach (var model in _config.Folders)
@@ -134,7 +135,8 @@ public sealed class FolderManager : IDisposable
 
         // 退出前把被我们隐藏的桌面图标全部还原：程序不在运行时，图标必须回到桌面，
         // 否则用户会以为图标丢了。标记保留在配置里，下次启动会重新隐藏进文件夹。
-        RestoreHiddenAttributes();
+        // 必须按内存中的配置还原：若上次落盘失败，磁盘上可能还没有刚隐藏的条目。
+        RestoreHiddenAttributes(_config);
         SaveCore();
         _hook.Dispose();
         _bandTimer?.Stop();
@@ -219,9 +221,9 @@ public sealed class FolderManager : IDisposable
         }
 
         CloseMenu();
-        foreach (var item in window.Model.Items) RestoreToDesktop(item);
         _windows.Remove(window);
-        _config.Folders.Remove(window.Model); // 显式删除，避免「窗口数为 0 时保留旧配置」把它留下
+        _config.Folders.Remove(window.Model);
+        foreach (var item in window.Model.Items) RestoreToDesktop(item);
         Save();
 
         window.PlayDelete(() =>
@@ -318,7 +320,7 @@ public sealed class FolderManager : IDisposable
 
         if (added == 0) return;
 
-        Log.Info($"拖入 {added} 个条目到「{window.Model.Name}」：{string.Join(", ", paths.Take(8))}");
+        Log.Info($"拖入 {added} 个条目到「{window.Model.Name}」");
 
         // 视图重建失败也不能丢数据：先记录异常，再保证配置落库
         try
@@ -521,7 +523,14 @@ public sealed class FolderManager : IDisposable
         return NativeMethods.FindWindow("Progman", null);
     }
 
-    public void RefreshBackdrop() => Backdrop.CaptureDesktop();
+    public void RefreshBackdrop()
+    {
+        Backdrop.CaptureDesktop(OwnHandles());
+        ApplyBandOrder();
+    }
+
+    private List<IntPtr> OwnHandles() =>
+        _windows.Select(w => w.Handle).Where(h => h != IntPtr.Zero).ToList();
 
     public void OnSystemSettingChanged(long settingId)
     {
@@ -556,12 +565,9 @@ public sealed class FolderManager : IDisposable
 
     private void SaveCore()
     {
-        // 窗口数为 0 时沿用 _config.Folders：
-        // 应用退出时 WPF 会先关闭所有窗口再触发 OnExit，此时若按窗口列表重建会把配置清空。
-        // 真正的删除走 DeleteFolder，已显式从 _config.Folders 移除。
-        if (_windows.Count > 0)
-            _config.Folders = _windows.Select(w => w.Model).ToList();
-
+        // 始终以 _config.Folders 为准：窗口列表会被 BringToFront 重排，
+        // 且退出时 WPF 会先关窗口再触发 OnExit。增删文件夹时已同步维护 _config.Folders。
+        ConfigStore.Normalize(_config);
         _config.Theme = ThemeService.ToText(Theme.Mode);
         _config.HideOnDrop = HideOnDrop;
         if (_store.Save(_config)) _dirty = false;
@@ -590,16 +596,20 @@ public sealed class FolderManager : IDisposable
     /// 只还原隐藏属性、保留 hiddenByUs 标记（用于退出与看门狗）。
     /// 幂等：已经可见的文件不会被改动。
     /// </summary>
-    public void RestoreHiddenAttributes()
+    public void RestoreHiddenAttributes() => RestoreHiddenAttributes(_config);
+
+    internal static void RestoreHiddenAttributes(AppConfig? config)
     {
-        var config = _store.Load();
         if (config is null) return;
+        ConfigStore.Normalize(config);
 
         var restored = 0;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var folder in config.Folders)
         foreach (var item in folder.Items)
         {
             if (!item.HiddenByUs) continue;
+            if (!seen.Add(item.Path)) continue;
             try
             {
                 if (!File.Exists(item.Path)) continue;
@@ -622,7 +632,7 @@ public sealed class FolderManager : IDisposable
 
     /// <summary>
     /// 启动时把「位于桌面且在文件夹里」的条目重新设为隐藏（上次退出时已还原）。
-    /// 不依赖 hiddenByUs 标记是否还在：只要条目还在文件夹里，就该收纳在文件夹中。
+    /// 用户事先自己隐藏的文件不会被认领：移除时也不会被我们擅自取消隐藏。
     /// </summary>
     private void ApplyHiddenState()
     {
@@ -638,16 +648,23 @@ public sealed class FolderManager : IDisposable
                 if (!IsOnDesktop(item.Path)) continue;
 
                 var attrs = File.GetAttributes(item.Path);
-                if ((attrs & FileAttributes.Hidden) == 0)
+                var hidden = (attrs & FileAttributes.Hidden) != 0;
+                if (!hidden)
                 {
                     File.SetAttributes(item.Path, attrs | FileAttributes.Hidden);
                     NativeMethods.SHChangeNotify(NativeMethods.SHCNE_UPDATEITEM, NativeMethods.SHCNF_PATHW,
                         item.Path, IntPtr.Zero);
                     Log.Info($"已重新隐藏桌面图标：{item.Path}");
-                }
 
-                if (!item.HiddenByUs)
+                    if (!item.HiddenByUs)
+                    {
+                        item.HiddenByUs = true;
+                        changed = true;
+                    }
+                }
+                else if (!item.HiddenByUs && AnyHiddenByUs(item.Path, item))
                 {
+                    // 同一路径已在其他文件夹里被我们隐藏，共享所有权
                     item.HiddenByUs = true;
                     changed = true;
                 }
@@ -667,13 +684,19 @@ public sealed class FolderManager : IDisposable
     /// </summary>
     public void RestoreAllHidden()
     {
-        var count = 0;
-        foreach (var w in _windows)
-        foreach (var item in w.Model.Items)
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var folder in _config.Folders)
+        foreach (var item in folder.Items)
         {
             if (!item.HiddenByUs) continue;
-            RestoreToDesktop(item);
-            count++;
+            item.HiddenByUs = false;
+            paths.Add(item.Path);
+        }
+
+        var count = 0;
+        foreach (var path in paths)
+        {
+            if (TryUnhide(path)) count++;
         }
 
         HideOnDrop = false;
@@ -690,7 +713,12 @@ public sealed class FolderManager : IDisposable
             if (!IsOnDesktop(item.Path)) return;
 
             var attrs = File.GetAttributes(item.Path);
-            if ((attrs & FileAttributes.Hidden) != 0) return; // 原本就是隐藏的，不碰它
+            if ((attrs & FileAttributes.Hidden) != 0)
+            {
+                // 已经隐藏：只有我们在别处藏过同一路径时才共享所有权；用户自己藏的不认领
+                if (AnyHiddenByUs(item.Path, item)) item.HiddenByUs = true;
+                return;
+            }
 
             File.SetAttributes(item.Path, attrs | FileAttributes.Hidden);
             item.HiddenByUs = true;
@@ -704,31 +732,46 @@ public sealed class FolderManager : IDisposable
         }
     }
 
-    /// <summary>把本程序隐藏过的图标还原为可见。</summary>
+    /// <summary>把本程序隐藏过的图标还原为可见。同一路径仍被其他文件夹引用时保持隐藏。</summary>
     private void RestoreToDesktop(AppItem item)
     {
         if (!item.HiddenByUs) return;
+        item.HiddenByUs = false;
+        if (AnyHiddenByUs(item.Path, item)) return;
+        TryUnhide(item.Path);
+    }
+
+    private bool AnyHiddenByUs(string path, AppItem? except)
+    {
+        foreach (var folder in _config.Folders)
+        foreach (var other in folder.Items)
+        {
+            if (ReferenceEquals(other, except)) continue;
+            if (!other.HiddenByUs) continue;
+            if (string.Equals(other.Path, path, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryUnhide(string path)
+    {
         try
         {
-            if (File.Exists(item.Path))
-            {
-                var attrs = File.GetAttributes(item.Path);
-                if ((attrs & FileAttributes.Hidden) != 0)
-                {
-                    File.SetAttributes(item.Path, attrs & ~FileAttributes.Hidden);
-                    NativeMethods.SHChangeNotify(NativeMethods.SHCNE_UPDATEITEM, NativeMethods.SHCNF_PATHW,
-                        item.Path, IntPtr.Zero);
-                    Log.Info($"已还原桌面图标：{item.Path}");
-                }
-            }
+            if (!File.Exists(path)) return false;
+            var attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.Hidden) == 0) return false;
+
+            File.SetAttributes(path, attrs & ~FileAttributes.Hidden);
+            NativeMethods.SHChangeNotify(NativeMethods.SHCNE_UPDATEITEM, NativeMethods.SHCNF_PATHW,
+                path, IntPtr.Zero);
+            Log.Info($"已还原桌面图标：{path}");
+            return true;
         }
         catch (Exception ex)
         {
-            Log.Warn($"还原桌面图标失败 {item.Path}：{ex.Message}");
-        }
-        finally
-        {
-            item.HiddenByUs = false;
+            Log.Warn($"还原桌面图标失败 {path}：{ex.Message}");
+            return false;
         }
     }
 
@@ -791,8 +834,10 @@ public sealed class FolderManager : IDisposable
 
     private Point FindFreeSpot()
     {
-        var v = NativeMethods.GetVirtualScreen();
-        var monitor = NativeMethods.MonitorFromPoint((int)(v.X + v.Width / 2), (int)(v.Y + v.Height / 2));
+        var shell = _desktop != IntPtr.Zero ? _desktop : NativeMethods.GetShellWindow();
+        var monitor = shell != IntPtr.Zero
+            ? NativeMethods.MonitorFromWindow(shell, NativeMethods.MONITOR_DEFAULTTOPRIMARY)
+            : NativeMethods.MonitorFromPoint(0, 0);
         var work = NativeMethods.GetWorkArea(monitor);
         var dpi = NativeMethods.GetDpiAt(work.Left + 100, work.Top + 100);
 

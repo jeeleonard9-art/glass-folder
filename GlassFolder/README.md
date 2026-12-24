@@ -115,6 +115,8 @@ dotnet publish -c Release -r win-x64 \
 ```
 
 `x` / `y` 是折叠态方块左上角在**虚拟桌面**上的物理像素坐标；`size` 为 0/1/2（小/中/大）。
+`hideOnDrop` 表示拖入时是否隐藏桌面原图标；每个条目的 `hiddenByUs` 表示该隐藏是否由本程序设置。
+若配置文件损坏，启动时会把它备份为 `config.json.corrupt`，不会当成首次运行覆盖掉。
 
 ---
 
@@ -161,7 +163,7 @@ dotnet publish -c Release -r win-x64 \
 
 ## 六、诊断命令
 
-程序内置三个不创建桌面窗口的诊断模式：
+程序内置不创建桌面窗口的诊断与恢复模式：
 
 ```bash
 GlassFolder.exe --selftest [--out <目录>]   # 配置读写、图标提取、背景快照、几何换算自检
@@ -169,6 +171,7 @@ GlassFolder.exe --preview  [--out <目录>] [--backdrop <桌面图>]
                                            # 把玻璃面板离线渲染成 PNG（叠在桌面图上），用于检查视觉
 GlassFolder.exe --probe    [--out <文件>]   # 枚举顶层窗口，确认文件夹是否贴在桌面之上
 GlassFolder.exe --restore                    # 立即还原所有被隐藏的桌面图标（无需主程序运行）
+GlassFolder.exe --watchdog <pid>             # 等待主进程退出后还原图标（由主程序自动启动）
 ```
 
 主程序启动时会自动拉起一个看门狗进程（`--watchdog <pid>`），主进程无论以何种方式退出，
@@ -205,7 +208,7 @@ GlassFolder/
   Interop/
     NativeMethods.cs      Win32 声明
     ShellIcons.cs         Shell 图标提取
-  Diagnostics.cs          --preview / --selftest / --probe
+  Diagnostics.cs          --preview / --selftest / --probe / --restore / --watchdog
   Assets/app.ico
 ```
 
@@ -214,7 +217,8 @@ GlassFolder/
 ## 八、已知限制
 
 - 玻璃背景来自桌面快照（启动时拍摄，之后每 15 秒、以及壁纸/显示设置变化时刷新），
-  因此动态壁纸的变化会有最多 15 秒的延迟；刷新时会临时隐藏文件夹窗口，同一帧内完成，不会闪烁。
+  因此动态壁纸的变化会有最多 15 秒的延迟。优先用 PrintWindow 只渲染桌面窗口，因此刷新时不必隐藏文件夹；
+  仅在 PrintWindow 不可用、画面空白、或虚拟桌面超出主显示器时，才临时隐藏自有窗口后整屏抓图。
 - 隐藏是通过文件属性实现的：如果你用其他工具清除了该属性，图标会重新出现在桌面；
   程序下次启动时会自动同步标记，不会重复「还原」。
 - 文件夹名称带一块半透明底板，用于保证压在桌面图标文字上时仍然可读。

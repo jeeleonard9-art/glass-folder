@@ -171,26 +171,30 @@ public sealed class RenameWindow : Window
     /// </summary>
     private void StealFocus()
     {
+        uint foregroundThread = 0;
+        var myThread = NativeMethods.GetCurrentThreadId();
+        var attached = false;
         try
         {
             var foreground = NativeMethods.GetForegroundWindow();
-            var foregroundThread = foreground == IntPtr.Zero
+            foregroundThread = foreground == IntPtr.Zero
                 ? 0
                 : NativeMethods.GetWindowThreadProcessId(foreground, out _);
-            var myThread = NativeMethods.GetCurrentThreadId();
 
             if (foregroundThread != 0 && foregroundThread != myThread)
-                NativeMethods.AttachThreadInput(myThread, foregroundThread, true);
+                attached = NativeMethods.AttachThreadInput(myThread, foregroundThread, true);
 
             NativeMethods.SetForegroundWindow(_hwnd);
             NativeMethods.SetFocus(_hwnd);
-
-            if (foregroundThread != 0 && foregroundThread != myThread)
-                NativeMethods.AttachThreadInput(myThread, foregroundThread, false);
         }
         catch (Exception ex)
         {
             Log.Warn($"重命名框抢占焦点失败：{ex.Message}");
+        }
+        finally
+        {
+            if (attached)
+                NativeMethods.AttachThreadInput(myThread, foregroundThread, false);
         }
 
         Activate();
